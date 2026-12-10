@@ -1,0 +1,27 @@
+name = "qoqer-rizz"
+main = "src/worker/index.ts"
+compatibility_date = "2025-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+APP_ENV = "development"
+SYNTHETIC_DATA_ONLY = "true"
+AI_PROVIDER = "gemini"
+
+[[queues.producers]]
+binding = "OUTBOX_RETRY_QUEUE"
+queue = "outbox-retry"
+
+[[queues.consumers]]
+queue = "outbox-retry"
+max_batch_size = 10
+max_retries = 5
+dead_letter_queue = "outbox-dlq"
+
+[[queues.consumers]]
+queue = "outbox-dlq"
+max_batch_size = 10
+max_retries = 1
+
+[triggers]
+crons = ["*/30 * * * *"]
