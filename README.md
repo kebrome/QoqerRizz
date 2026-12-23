@@ -1,6 +1,6 @@
 # QoqerRizz
 
-A Telegram Business AI Wingman & Messaging Assistant built on **Cloudflare Workers**, **Durable Objects**, **Cloudflare Queues**, **Neon PostgreSQL (Drizzle ORM)**, **Gemini AI**, and a **React Telegram Mini App**.
+A Telegram Business AI Wingman & Messaging Assistant built for habesha audence on **Cloudflare Workers**, **Durable Objects**, **Cloudflare Queues**, **Neon PostgreSQL (Drizzle ORM)**, **Gemini AI**, and a **React Telegram Mini App**.
 
 ---
 
