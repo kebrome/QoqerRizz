@@ -1,0 +1,1 @@
+ALTER TABLE "reply_drafts" ADD COLUMN "origin_mode" "reply_mode" DEFAULT 'APPROVAL' NOT NULL;

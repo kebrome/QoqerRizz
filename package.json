@@ -4,9 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.miniapp.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "miniapp:dev": "vite",
+    "miniapp:build": "vite build",
+    "miniapp:typecheck": "tsc -p tsconfig.miniapp.json --noEmit",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate"
   },
@@ -14,12 +17,21 @@
     "@neondatabase/serverless": "^1.0.0",
     "drizzle-orm": "^0.41.0",
     "grammy": "^1.35.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "zod": "^3.24.2"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250401.0",
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^5.0.0",
     "drizzle-kit": "^0.30.6",
+    "jsdom": "^31.3.0",
+    "pg": "^8.23.1",
     "typescript": "^5.8.2",
+    "vite": "^7.0.0",
     "vitest": "^3.1.1",
     "wrangler": "^4.10.0"
   }

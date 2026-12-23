@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { DeferredBurstScheduler } from "../../src/adapters/deferred-burst-scheduler.js";
+import type { DraftSendService } from "../../src/application/draft-send-service.js";
 import { OutboxDispatcher } from "../../src/application/outbox-dispatcher.js";
 import type { BurstScheduler } from "../../src/ports/burst-scheduler.js";
 import type {
+  BurstRepository,
   IngestRepository,
   OutboxEventRecord,
   OutboxRepository
@@ -63,7 +65,12 @@ function createInMemoryOutboxRepo(
     ),
     processConnectionChangedAtomically: vi.fn(async () => {
       state.status = "DELIVERED";
-      return { processed: true, reason: "delivered" };
+      return {
+        processed: true,
+        reason: "delivered",
+        notificationId: null,
+        haltedBursts: []
+      };
     }),
     reconcileDlqEvent: vi.fn(async () => ({ action: "REQUEUED_FOR_CRON" as const }))
   };
@@ -74,6 +81,7 @@ const baseContactMsgEvent: OutboxEventRecord = {
   ownerId: "owner-1",
   contactId: "contact-1",
   businessConnectionId: "conn-1",
+  replyDraftId: null,
   eventType: "CONTACT_MSG",
   payloadJson: {
     messageId: "msg-1",
@@ -174,7 +182,8 @@ describe("OutboxDispatcher", () => {
     const ingestRepo = {
       purgeExpiredStagingRows: vi.fn(async () => ({
         deletedPendingMessages: 3,
-        deletedPendingMutations: 1
+        deletedPendingMutations: 1,
+        deletedPendingReactivations: 2
       }))
     } as unknown as IngestRepository;
 
@@ -191,7 +200,194 @@ describe("OutboxDispatcher", () => {
       delivered: 0,
       deferred: 1,
       purgedPendingMessages: 3,
-      purgedPendingMutations: 1
+      purgedPendingMutations: 1,
+      purgedPendingReactivations: 2,
+      replayedConnections: 0,
+      recoveredProcessingBursts: 0,
+      recoveredOverdueBursts: 0
     });
+  });
+
+  it("routes claimed SEND_DRAFT outbox events to DraftSendService", async () => {
+    const draftEvent: OutboxEventRecord = {
+      ...baseContactMsgEvent,
+      id: "evt-draft-1",
+      eventType: "SEND_DRAFT",
+      replyDraftId: "draft-123"
+    };
+    const repo = createInMemoryOutboxRepo(draftEvent);
+    const draftSendService = {
+      executeAuthorizedDraftSend: vi.fn(async () => "SENT" as const)
+    } as unknown as DraftSendService;
+
+    const dispatcher = new OutboxDispatcher(
+      repo,
+      new DeferredBurstScheduler(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      draftSendService
+    );
+
+    const outcome = await dispatcher.dispatchById("evt-draft-1", "cron");
+    expect(outcome).toBe("DELIVERED");
+    expect(draftSendService.executeAuthorizedDraftSend).toHaveBeenCalledWith({
+      outboxEventId: "evt-draft-1",
+      outboxLeaseToken: expect.any(String),
+      draftId: "draft-123"
+    });
+  });
+
+  it("never routes non-SEND_DRAFT events to DraftSendService even if replyDraftId is non-null", async () => {
+    const nonDraftEvent: OutboxEventRecord = {
+      ...baseContactMsgEvent,
+      id: "evt-non-draft",
+      eventType: "CONTACT_MSG",
+      replyDraftId: "draft-999"
+    };
+    const repo = createInMemoryOutboxRepo(nonDraftEvent);
+    const draftSendService = {
+      executeAuthorizedDraftSend: vi.fn(async () => "SENT" as const)
+    } as unknown as DraftSendService;
+
+    const dispatcher = new OutboxDispatcher(
+      repo,
+      new DeferredBurstScheduler(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      draftSendService
+    );
+
+    const outcome = await dispatcher.dispatchById("evt-non-draft", "queue");
+    expect(outcome).toBe("DEFERRED");
+    expect(draftSendService.executeAuthorizedDraftSend).not.toHaveBeenCalled();
+  });
+
+  it("throws rather than silently skipping when a SEND_DRAFT outbox event has no DraftSendService", async () => {
+    const draftEvent: OutboxEventRecord = {
+      ...baseContactMsgEvent,
+      id: "evt-draft-2",
+      eventType: "SEND_DRAFT",
+      replyDraftId: "draft-456"
+    };
+    const repo = createInMemoryOutboxRepo(draftEvent);
+    const dispatcher = new OutboxDispatcher(repo, new DeferredBurstScheduler());
+
+    const outcome = await dispatcher.dispatchById("evt-draft-2", "queue");
+    expect(outcome).toBe("RETRY_SCHEDULED");
+    expect(repo.state.attempts).toBe(1);
+  });
+
+  it("fans out CONNECTION_CHANGED halted bursts to BurstScheduler.cancelForOwnerReply", async () => {
+    const connEvent: OutboxEventRecord = {
+      ...baseContactMsgEvent,
+      id: "evt-conn-1",
+      contactId: null,
+      eventType: "CONNECTION_CHANGED"
+    };
+    const repo = createInMemoryOutboxRepo(connEvent);
+    repo.processConnectionChangedAtomically = vi.fn(async () => ({
+      processed: true,
+      reason: "delivered",
+      notificationId: null,
+      haltedBursts: [
+        {
+          ownerId: "owner-1",
+          businessConnectionId: "conn-1",
+          contactId: "contact-1",
+          generation: 4
+        }
+      ]
+    }));
+
+    const cancelMock = vi.fn(async () => ({ outcome: "ACCEPTED" as const }));
+    const scheduler: BurstScheduler = {
+      enqueueContactMessage: vi.fn(async () => ({ outcome: "ACCEPTED" as const })),
+      cancelForOwnerReply: cancelMock,
+      recoverOverdueBurst: vi.fn(async () => ({ outcome: "ACCEPTED" as const }))
+    };
+
+    const dispatcher = new OutboxDispatcher(repo, scheduler);
+    const outcome = await dispatcher.dispatchById("evt-conn-1", "waitUntil");
+
+    expect(outcome).toBe("DELIVERED");
+    expect(cancelMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ownerId: "owner-1",
+        businessConnectionId: "conn-1",
+        contactId: "contact-1",
+        generation: 4,
+        reason: "CONNECTION_DISABLED"
+      })
+    );
+  });
+
+  it("recovers expired PROCESSING bursts and overdue PENDING_BURSTs during Cron sweep", async () => {
+    const repo = createInMemoryOutboxRepo({
+      ...baseContactMsgEvent,
+      status: "DELIVERED"
+    });
+    const recoverMock = vi.fn(async () => ({ outcome: "ACCEPTED" as const }));
+    const scheduler: BurstScheduler = {
+      enqueueContactMessage: vi.fn(async () => ({ outcome: "ACCEPTED" as const })),
+      cancelForOwnerReply: vi.fn(async () => ({ outcome: "ACCEPTED" as const })),
+      recoverOverdueBurst: recoverMock
+    };
+    const burstRepo: BurstRepository = {
+      claimForProcessing: vi.fn(),
+      getAuthoritativeBurstState: vi.fn(),
+      validateProcessingLease: vi.fn(),
+      completeBurstProcessingAtomically: vi.fn(),
+      releaseProcessingOnFailure: vi.fn(),
+      listNonDeletedBurstMessages: vi.fn(),
+      listRecentConversationMessages: vi.fn(),
+      recoverExpiredProcessingBursts: vi.fn(async () => [
+        {
+          burstId: "b-1",
+          ownerId: "owner-1",
+          businessConnectionId: "conn-1",
+          contactId: "contact-1",
+          generation: 2,
+          burstStartedAt: new Date(1000),
+          scheduledReplyAt: new Date(13000),
+          maxWaitAt: new Date(46000),
+          isUrgent: false
+        }
+      ]),
+      findOverdueBursts: vi.fn(async () => [
+        {
+          burstId: "b-2",
+          ownerId: "owner-1",
+          businessConnectionId: "conn-1",
+          contactId: "contact-2",
+          status: "PENDING_BURST" as const,
+          generation: 5,
+          burstStartedAt: new Date(2000),
+          scheduledReplyAt: new Date(5000),
+          maxWaitAt: new Date(47000),
+          isUrgent: true
+        }
+      ])
+    };
+
+    const dispatcher = new OutboxDispatcher(
+      repo,
+      scheduler,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      burstRepo
+    );
+
+    const summary = await dispatcher.runCronRecoverySweep(20);
+    expect(summary.recoveredProcessingBursts).toBe(1);
+    expect(summary.recoveredOverdueBursts).toBe(1);
+    expect(recoverMock).toHaveBeenCalledTimes(2);
   });
 });

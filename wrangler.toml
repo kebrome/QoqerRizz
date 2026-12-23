@@ -3,10 +3,17 @@ main = "src/worker/index.ts"
 compatibility_date = "2025-04-01"
 compatibility_flags = ["nodejs_compat"]
 
+[assets]
+directory = "./dist/miniapp"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/healthz", "/readyz", "/webhooks/*", "/api/*"]
+
 [vars]
 APP_ENV = "development"
 SYNTHETIC_DATA_ONLY = "true"
 AI_PROVIDER = "gemini"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 [[queues.producers]]
 binding = "OUTBOX_RETRY_QUEUE"
@@ -23,5 +30,44 @@ queue = "outbox-dlq"
 max_batch_size = 10
 max_retries = 1
 
+[[durable_objects.bindings]]
+name = "CHAT_BURST_DO"
+class_name = "ChatBurstDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatBurstDO"]
+
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["*/5 * * * *"]
+
+[env.staging]
+name = "qoqer-rizz-staging"
+
+[env.staging.vars]
+APP_ENV = "staging"
+SYNTHETIC_DATA_ONLY = "true"
+AI_PROVIDER = "gemini"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+[[env.staging.durable_objects.bindings]]
+name = "CHAT_BURST_DO"
+class_name = "ChatBurstDO"
+
+[[env.staging.queues.producers]]
+binding = "OUTBOX_RETRY_QUEUE"
+queue = "outbox-retry-staging"
+
+[[env.staging.queues.consumers]]
+queue = "outbox-retry-staging"
+max_batch_size = 10
+max_retries = 5
+dead_letter_queue = "outbox-dlq-staging"
+
+[[env.staging.queues.consumers]]
+queue = "outbox-dlq-staging"
+max_batch_size = 10
+max_retries = 1
+
+[env.staging.triggers]
+crons = ["*/5 * * * *"]

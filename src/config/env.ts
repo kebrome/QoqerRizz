@@ -29,7 +29,16 @@ export const workerEnvSchema = z
 
     AI_PROVIDER: z.enum(["gemini", "mock"]).default("gemini"),
     GEMINI_API_KEY: z.string().optional(),
-    GEMINI_MODEL: z.string().default("gemini-2.5-flash")
+    GEMINI_MODEL: z.string().default("gemini-3.5-flash-lite"),
+    GEMINI_TEMPERATURE: z.coerce.number().min(0).max(2).default(0.7),
+    AI_RATE_LIMIT_OWNER_24H: positiveIntStringSchema.default("100"),
+    AI_RATE_LIMIT_CONTACT_24H: positiveIntStringSchema.default("20"),
+
+    MINIAPP_SESSION_SECRET: z
+      .string()
+      .min(32, "MINIAPP_SESSION_SECRET must be >= 32 chars")
+      .optional(),
+    MINIAPP_URL: z.string().url().optional()
   })
   .superRefine((env, ctx) => {
     if (env.AI_PROVIDER === "gemini" && !env.GEMINI_API_KEY) {
@@ -45,6 +54,14 @@ export const workerEnvSchema = z
         code: z.ZodIssueCode.custom,
         path: ["SYNTHETIC_DATA_ONLY"],
         message: "Production environment cannot run with SYNTHETIC_DATA_ONLY=true"
+      });
+    }
+
+    if (env.APP_ENV === "production" && env.AI_PROVIDER === "mock") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["AI_PROVIDER"],
+        message: "Production environment cannot run with AI_PROVIDER=mock"
       });
     }
   });

@@ -15,10 +15,19 @@ const validDevEnv = {
 };
 
 describe("parseWorkerEnv", () => {
-  it("parses valid synthetic development environment", () => {
+  it("parses valid synthetic development environment and defaults GEMINI_MODEL to gemini-3.5-flash-lite", () => {
     const parsed = parseWorkerEnv(validDevEnv);
     expect(parsed.BUSINESS_BOT_ID).toBe(1002);
     expect(parsed.SYNTHETIC_DATA_ONLY).toBe(true);
+    expect(parsed.GEMINI_MODEL).toBe("gemini-3.5-flash-lite");
+  });
+
+  it("honors explicit GEMINI_MODEL override", () => {
+    const parsed = parseWorkerEnv({
+      ...validDevEnv,
+      GEMINI_MODEL: "gemini-custom-override"
+    });
+    expect(parsed.GEMINI_MODEL).toBe("gemini-custom-override");
   });
 
   it("rejects production environment if SYNTHETIC_DATA_ONLY is true", () => {
@@ -34,5 +43,16 @@ describe("parseWorkerEnv", () => {
   it("requires GEMINI_API_KEY when AI_PROVIDER is gemini", () => {
     const { GEMINI_API_KEY: _removed, ...withoutKey } = validDevEnv;
     expect(() => parseWorkerEnv(withoutKey)).toThrow(/GEMINI_API_KEY/);
+  });
+
+  it("rejects production environment if AI_PROVIDER is mock", () => {
+    expect(() =>
+      parseWorkerEnv({
+        ...validDevEnv,
+        APP_ENV: "production",
+        SYNTHETIC_DATA_ONLY: "false",
+        AI_PROVIDER: "mock"
+      })
+    ).toThrow(/AI_PROVIDER/);
   });
 });

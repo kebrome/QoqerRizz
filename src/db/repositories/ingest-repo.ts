@@ -1,18 +1,25 @@
-import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { createHttpDb, withTransaction, type TransactionHandle } from "../index.js";
 import {
   auditLogs,
+  burstMessages,
   businessConnections,
+  configNotifications,
+  connectionConversations,
   contacts,
   conversationBursts,
+  deletedAccounts,
+  deletedConnections,
   messages,
   outboxEvents,
   owners,
   pendingBusinessMessages,
+  pendingConnectionReactivations,
   pendingMessageMutations,
   processedUpdates,
   replyDrafts
 } from "../schema.js";
+import { stagePendingBriefCandidateTx } from "./brief-repo.js";
 import { computeBurstSchedule } from "../../domain/burst-policy.js";
 import { classifyBusinessMessageSender } from "../../domain/sender-classifier.js";
 import { detectUrgency } from "../../domain/urgency.js";
@@ -32,7 +39,7 @@ import {
   type TelegramMessage
 } from "../../telegram/schemas.js";
 
-const STAGING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const STAGING_TTL_MS = 24 * 60 * 60 * 1000;
 
 function toRights(conn: TelegramBusinessConnection): BusinessBotRights {
   return {
@@ -139,6 +146,10 @@ export class DrizzleIngestRepository implements IngestRepository {
     connection: TelegramBusinessConnection
   ): Promise<IngestConnectionResult> {
     return withTransaction(this.databaseUrl, async (tx) => {
+      // Canonical lock order: 1) owner_tg:<telegramUserId>, 2) biz_conn:<connectionId>
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${`owner_tg:${connection.user.id}`}, 0))`
+      );
       await tx.execute(
         sql`SELECT pg_advisory_xact_lock(hashtextextended(${`biz_conn:${connection.id}`}, 0))`
       );
@@ -153,6 +164,137 @@ export class DrizzleIngestRepository implements IngestRepository {
         return {
           deduplicated: true,
           stale: false,
+          suppressed: false,
+          reactivationNotificationId: null,
+          outboxEventId: null,
+          connectionId: null
+        };
+      }
+
+      // Check deleted_accounts tombstone before linking or creating any connection
+      const [deletedAcc] = await tx
+        .select()
+        .from(deletedAccounts)
+        .where(eq(deletedAccounts.telegramUserId, connection.user.id));
+
+      if (deletedAcc) {
+        await tx
+          .insert(deletedConnections)
+          .values({
+            telegramConnectionId: connection.id,
+            lastSeenUpdateId: updateId
+          })
+          .onConflictDoUpdate({
+            target: deletedConnections.telegramConnectionId,
+            set: {
+              lastSeenUpdateId: sql`GREATEST(${deletedConnections.lastSeenUpdateId}, ${updateId})`
+            }
+          });
+
+        await tx
+          .delete(pendingBusinessMessages)
+          .where(eq(pendingBusinessMessages.telegramConnectionId, connection.id));
+
+        return {
+          deduplicated: false,
+          stale: false,
+          suppressed: true,
+          reactivationNotificationId: null,
+          outboxEventId: null,
+          connectionId: null
+        };
+      }
+
+      const [owner] = await tx
+        .select()
+        .from(owners)
+        .where(eq(owners.telegramUserId, connection.user.id));
+
+      const rights = toRights(connection);
+
+      // Check deleted_connections tombstone (requires explicit reactivation even after re-registration)
+      const [deletedConn] = await tx
+        .select()
+        .from(deletedConnections)
+        .where(eq(deletedConnections.telegramConnectionId, connection.id));
+
+      if (deletedConn) {
+        if (updateId <= deletedConn.lastSeenUpdateId) {
+          return {
+            deduplicated: false,
+            stale: true,
+            suppressed: true,
+            reactivationNotificationId: null,
+            outboxEventId: null,
+            connectionId: null
+          };
+        }
+
+        let reactivationNotificationId: string | null = null;
+        if (
+          owner &&
+          owner.status === "ACTIVE" &&
+          owner.configChatId &&
+          connection.is_enabled
+        ) {
+          const expiresAt = new Date(Date.now() + STAGING_TTL_MS);
+          await tx
+            .insert(pendingConnectionReactivations)
+            .values({
+              telegramConnectionId: connection.id,
+              ownerId: owner.id,
+              telegramUserId: connection.user.id,
+              userChatId: connection.user_chat_id,
+              rightsJson: rights,
+              lastUpdateId: updateId,
+              expiresAt
+            })
+            .onConflictDoUpdate({
+              target: pendingConnectionReactivations.telegramConnectionId,
+              set: {
+                rightsJson: rights,
+                lastUpdateId: updateId,
+                expiresAt
+              },
+              where: sql`${pendingConnectionReactivations.lastUpdateId} < ${updateId}`
+            });
+
+          const [notif] = await tx
+            .insert(configNotifications)
+            .values({
+              ownerId: owner.id,
+              chatId: owner.configChatId,
+              idempotencyKey: `biz:${updateId}:REACTIVATION_PROMPT`,
+              kind: "SEND_MESSAGE",
+              payloadJson: {
+                text: `A previously deleted Telegram Business connection (${connection.id}) was re-enabled in Telegram. Do you want to reactivate it in QoqerRizz?`,
+                replyMarkup: {
+                  inline_keyboard: [
+                    [
+                      {
+                        text: "Re-activate Connection",
+                        callback_data: `conn:reactivate:${connection.id}`
+                      },
+                      {
+                        text: "Keep Disabled",
+                        callback_data: `conn:keep_disabled:${connection.id}`
+                      }
+                    ]
+                  ]
+                }
+              },
+              status: "PENDING"
+            })
+            .onConflictDoNothing()
+            .returning({ id: configNotifications.id });
+          reactivationNotificationId = notif?.id ?? null;
+        }
+
+        return {
+          deduplicated: false,
+          stale: false,
+          suppressed: true,
+          reactivationNotificationId,
           outboxEventId: null,
           connectionId: null
         };
@@ -167,23 +309,24 @@ export class DrizzleIngestRepository implements IngestRepository {
         return {
           deduplicated: false,
           stale: true,
+          suppressed: false,
+          reactivationNotificationId: null,
           outboxEventId: null,
           connectionId: existing.id
         };
       }
 
-      const [owner] = await tx
-        .select()
-        .from(owners)
-        .where(eq(owners.telegramUserId, connection.user.id));
+      const ownerOnboarded =
+        owner !== undefined &&
+        (owner.status === "ACTIVE" || owner.status === "PAUSED");
 
-      const rights = toRights(connection);
-      const newStatus: BusinessConnectionStatus =
-        !owner || owner.status !== "ACTIVE"
-          ? "PENDING_ONBOARDING"
-          : connection.is_enabled
-            ? "ACTIVE"
-            : "DISABLED";
+      const newStatus: BusinessConnectionStatus = !ownerOnboarded
+        ? "PENDING_ONBOARDING"
+        : !connection.is_enabled
+          ? "DISABLED"
+          : !rights.canReply
+            ? "INSUFFICIENT_PERMISSIONS"
+            : "ACTIVE";
 
       const newState: ConnectionStateSnapshot = {
         status: newStatus,
@@ -216,7 +359,6 @@ export class DrizzleIngestRepository implements IngestRepository {
             rightsJson: rights,
             lastConnectionUpdateId: updateId,
             connectedAt: new Date(connection.date * 1000),
-            disconnectedAt: connection.is_enabled ? null : now,
             updatedAt: now
           })
           .returning({ id: businessConnections.id });
@@ -231,7 +373,6 @@ export class DrizzleIngestRepository implements IngestRepository {
             isEnabled: connection.is_enabled,
             rightsJson: rights,
             lastConnectionUpdateId: updateId,
-            disconnectedAt: connection.is_enabled ? null : now,
             updatedAt: now
           })
           .where(eq(businessConnections.id, existing.id));
@@ -265,6 +406,8 @@ export class DrizzleIngestRepository implements IngestRepository {
       return {
         deduplicated: false,
         stale: false,
+        suppressed: false,
+        reactivationNotificationId: null,
         outboxEventId,
         connectionId
       };
@@ -307,12 +450,77 @@ export class DrizzleIngestRepository implements IngestRepository {
     const { updateId, message, businessBotId, connectionKey, insertProcessedUpdate } =
       params;
 
+    // 1. Unlocked initial lookup to resolve owner_tg before acquiring locks in canonical order
+    const [initialConn] = await tx
+      .select({
+        telegramUserId: businessConnections.telegramUserId,
+        ownerId: businessConnections.ownerId
+      })
+      .from(businessConnections)
+      .where(eq(businessConnections.telegramConnectionId, connectionKey));
+
+    // 2. Canonical lock order: owner_tg:<telegramUserId> -> biz_conn:<telegramConnectionId> (ascending)
+    const isLikelyOwnerManual =
+      Boolean(initialConn) &&
+      message.from?.id === initialConn!.telegramUserId &&
+      !message.sender_business_bot;
+
+    if (initialConn) {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${`owner_tg:${initialConn.telegramUserId}`}, 0))`
+      );
+    }
+
+    let validConnIdsForOwner = new Set<string>();
+    if (isLikelyOwnerManual && initialConn!.ownerId) {
+      const ownerConns = await tx
+        .select({
+          id: businessConnections.id,
+          telegramConnectionId: businessConnections.telegramConnectionId
+        })
+        .from(businessConnections)
+        .where(eq(businessConnections.ownerId, initialConn!.ownerId))
+        .orderBy(asc(businessConnections.telegramConnectionId));
+
+      validConnIdsForOwner = new Set(ownerConns.map((c) => c.id));
+      const lockKeys = Array.from(
+        new Set([...ownerConns.map((c) => c.telegramConnectionId), connectionKey])
+      ).sort((a, b) => a.localeCompare(b));
+
+      for (const tgConnId of lockKeys) {
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtextextended(${`biz_conn:${tgConnId}`}, 0))`
+        );
+      }
+    } else {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${`biz_conn:${connectionKey}`}, 0))`
+      );
+    }
+
+    // 3. Revalidate connection & ownership after acquiring advisory locks
     const [connection] = await tx
       .select()
       .from(businessConnections)
       .where(eq(businessConnections.telegramConnectionId, connectionKey));
 
     if (!connection || connection.ownerId === null) {
+      const [deletedConn] = await tx
+        .select({ telegramConnectionId: deletedConnections.telegramConnectionId })
+        .from(deletedConnections)
+        .where(eq(deletedConnections.telegramConnectionId, connectionKey));
+
+      if (deletedConn) {
+        return {
+          deduplicated: false,
+          staged: false,
+          suppressed: true,
+          eligible: false,
+          outboxEventId: null,
+          reconciledDraftId: null
+        };
+      }
+
       // Stage durably without marking processed_updates so replay applies effects later
       const expiresAt = new Date(Date.now() + STAGING_TTL_MS);
       await tx
@@ -332,6 +540,7 @@ export class DrizzleIngestRepository implements IngestRepository {
       return {
         deduplicated: false,
         staged: true,
+        suppressed: false,
         eligible: false,
         outboxEventId: null,
         reconciledDraftId: null
@@ -349,6 +558,7 @@ export class DrizzleIngestRepository implements IngestRepository {
         return {
           deduplicated: true,
           staged: false,
+          suppressed: false,
           eligible: false,
           outboxEventId: null,
           reconciledDraftId: null
@@ -398,7 +608,21 @@ export class DrizzleIngestRepository implements IngestRepository {
       })
       .returning();
 
-    const text = message.text ?? message.caption ?? null;
+    // Strict text-only MVP: never substitute message.caption for message.text
+    const text =
+      typeof message.text === "string" ? message.text : null;
+    const hasNonEmptyText =
+      typeof message.text === "string" && message.text.trim().length > 0;
+    const hasUnsupportedMedia =
+      message.photo !== undefined ||
+      message.voice !== undefined ||
+      message.audio !== undefined ||
+      message.video !== undefined ||
+      message.video_note !== undefined ||
+      message.animation !== undefined ||
+      message.sticker !== undefined ||
+      message.document !== undefined;
+    const isSupportedTextMessage = hasNonEmptyText && !hasUnsupportedMedia;
     const sentAt = new Date(message.date * 1000);
 
     const [insertedMsg] = await tx
@@ -418,6 +642,30 @@ export class DrizzleIngestRepository implements IngestRepository {
       .returning({ id: messages.id });
 
     await applyPendingMutationsTx(tx, connection.id, message.message_id);
+
+    // Update 24h conversation eligibility ONLY for confirmed CONTACT messages
+    if (classification.role === "CONTACT") {
+      await tx
+        .insert(connectionConversations)
+        .values({
+          ownerId: owner.id,
+          businessConnectionId: connection.id,
+          contactId: contact!.id,
+          lastIncomingCustomerMsgAt: sentAt,
+          updatedAt: new Date()
+        })
+        .onConflictDoUpdate({
+          target: [
+            connectionConversations.ownerId,
+            connectionConversations.businessConnectionId,
+            connectionConversations.contactId
+          ],
+          set: {
+            lastIncomingCustomerMsgAt: sql`GREATEST(COALESCE(${connectionConversations.lastIncomingCustomerMsgAt}, '-infinity'::timestamptz), ${sentAt})`,
+            updatedAt: new Date()
+          }
+        });
+    }
 
     const messageId =
       insertedMsg?.id ??
@@ -448,6 +696,7 @@ export class DrizzleIngestRepository implements IngestRepository {
       return {
         deduplicated: false,
         staged: false,
+        suppressed: false,
         eligible: false,
         outboxEventId: null,
         reconciledDraftId
@@ -469,6 +718,7 @@ export class DrizzleIngestRepository implements IngestRepository {
       return {
         deduplicated: false,
         staged: false,
+        suppressed: false,
         eligible: false,
         outboxEventId: null,
         reconciledDraftId: null
@@ -479,6 +729,7 @@ export class DrizzleIngestRepository implements IngestRepository {
     const isEligible =
       connection.status === "ACTIVE" &&
       connection.isEnabled &&
+      connection.assistantEnabled &&
       connection.rightsJson.canReply &&
       owner.status === "ACTIVE";
 
@@ -491,6 +742,7 @@ export class DrizzleIngestRepository implements IngestRepository {
           messageId,
           connectionStatus: connection.status,
           isEnabled: connection.isEnabled,
+          assistantEnabled: connection.assistantEnabled,
           canReply: connection.rightsJson.canReply,
           ownerStatus: owner.status
         }
@@ -499,43 +751,190 @@ export class DrizzleIngestRepository implements IngestRepository {
       return {
         deduplicated: false,
         staged: false,
+        suppressed: false,
         eligible: false,
         outboxEventId: null,
         reconciledDraftId: null
       };
     }
 
-    // 4. Eligible OWNER_MANUAL -> cancel active burst, pause contact, cancel non-uncertain drafts
+    // 4. Eligible OWNER_MANUAL -> stage brief candidate if ARMED, cancel active burst, unleased outbox & stale drafts (without activating persistent Manual Takeover)
     if (classification.role === "OWNER_MANUAL") {
-      const pausedUntil = new Date(
-        Date.now() + owner.autoPauseOnOwnerReplyMin * 60 * 1000
-      );
-
       await tx
-        .update(contacts)
-        .set({ pausedUntil, updatedAt: new Date() })
-        .where(eq(contacts.id, contact!.id));
-
-      const [burst] = await tx
-        .insert(conversationBursts)
-        .values({
-          ownerId: owner.id,
-          contactId: contact!.id,
-          status: "CANCELLED_BY_OWNER",
-          generation: 1,
-          lastMessageId: messageId,
-          updatedAt: new Date()
+        .update(outboxEvents)
+        .set({
+          status: "CANCELLED",
+          lastError: "owner_manual_reply",
+          leaseToken: null,
+          leaseUntil: null
         })
-        .onConflictDoUpdate({
-          target: [conversationBursts.ownerId, conversationBursts.contactId],
-          set: {
+        .where(
+          and(
+            eq(outboxEvents.ownerId, owner.id),
+            eq(outboxEvents.contactId, contact!.id),
+            inArray(outboxEvents.eventType, ["CONTACT_MSG", "SEND_DRAFT"]),
+            inArray(outboxEvents.status, ["PENDING", "WAITING_RETRY"]),
+            sql`(${outboxEvents.leaseUntil} IS NULL OR ${outboxEvents.leaseUntil} < now())`
+          )
+        );
+
+      const briefStage = await stagePendingBriefCandidateTx(tx, {
+        ownerId: owner.id,
+        ownerTelegramUserId: owner.telegramUserId,
+        ownerConfigChatId: owner.configChatId,
+        businessConnectionId: connection.id,
+        contactId: contact!.id,
+        recipientDisplayName: displayName,
+        recipientUsername: message.chat.username ?? null,
+        telegramChatId: message.chat.id,
+        chatType: message.chat.type,
+        messageId,
+        isNewMessage: Boolean(insertedMsg)
+      });
+
+      let configNotificationId: string | null = null;
+      let stagedBriefId: string | null = null;
+      if (briefStage.staged) {
+        configNotificationId = briefStage.notificationId;
+        stagedBriefId = briefStage.briefId;
+        await tx.insert(auditLogs).values({
+          ownerId: owner.id,
+          actor: "OWNER",
+          action: "CONVERSATION_BRIEF_CANDIDATE_STAGED",
+          metadataJson: {
+            briefId: briefStage.briefId,
+            contactId: contact!.id,
+            businessConnectionId: connection.id,
+            messageId
+          }
+        });
+      } else if (briefStage.reason === "contact_already_has_active_brief") {
+        await tx.insert(auditLogs).values({
+          ownerId: owner.id,
+          actor: "SYSTEM",
+          action: "CONVERSATION_BRIEF_CLAIM_SKIPPED_EXISTING_ACTIVE",
+          metadataJson: {
+            contactId: contact!.id,
+            businessConnectionId: connection.id,
+            messageId
+          }
+        });
+      }
+
+      const existingBursts = await tx
+        .select()
+        .from(conversationBursts)
+        .where(
+          and(
+            eq(conversationBursts.ownerId, owner.id),
+            eq(conversationBursts.contactId, contact!.id)
+          )
+        )
+        .orderBy(asc(conversationBursts.businessConnectionId))
+        .for("update");
+
+      const outboxEventIds: string[] = [];
+      let primaryOutboxId: string | null = null;
+      let currentConnHandled = false;
+      const now = new Date();
+
+      for (const existing of existingBursts) {
+        const isCurrentConn = existing.businessConnectionId === connection.id;
+        if (isCurrentConn) {
+          currentConnHandled = true;
+        }
+
+        const [updatedBurst] = await tx
+          .update(conversationBursts)
+          .set({
             status: "CANCELLED_BY_OWNER",
             generation: sql`${conversationBursts.generation} + 1`,
-            lastMessageId: messageId,
-            updatedAt: new Date()
+            isUrgent: false,
+            burstStartedAt: null,
+            scheduledReplyAt: null,
+            maxWaitAt: null,
+            processingLeaseUntil: null,
+            processingLeaseToken: null,
+            attemptCount: 0,
+            lastFailureCode: null,
+            lastFailureReason: null,
+            lastFailureAt: null,
+            failedAt: null,
+            ...(isCurrentConn ? { lastMessageId: messageId } : {}),
+            updatedAt: now
+          })
+          .where(eq(conversationBursts.id, existing.id))
+          .returning({ generation: conversationBursts.generation });
+
+        if (isCurrentConn || validConnIdsForOwner.has(existing.businessConnectionId)) {
+          const [outbox] = await tx
+            .insert(outboxEvents)
+            .values({
+              ownerId: owner.id,
+              contactId: contact!.id,
+              businessConnectionId: existing.businessConnectionId,
+              eventType: "OWNER_MANUAL",
+              payloadJson: {
+                businessConnectionId: existing.businessConnectionId,
+                messageId,
+                generation: updatedBurst!.generation,
+                cancelledAtMs: now.getTime()
+              },
+              status: "PENDING"
+            })
+            .returning({ id: outboxEvents.id });
+
+          if (outbox) {
+            outboxEventIds.push(outbox.id);
+            if (isCurrentConn) {
+              primaryOutboxId = outbox.id;
+            }
           }
-        })
-        .returning({ generation: conversationBursts.generation });
+        }
+      }
+
+      if (!currentConnHandled) {
+        const [burst] = await tx
+          .insert(conversationBursts)
+          .values({
+            ownerId: owner.id,
+            businessConnectionId: connection.id,
+            contactId: contact!.id,
+            status: "CANCELLED_BY_OWNER",
+            generation: 1,
+            isUrgent: false,
+            burstStartedAt: null,
+            scheduledReplyAt: null,
+            maxWaitAt: null,
+            processingLeaseUntil: null,
+            processingLeaseToken: null,
+            lastMessageId: messageId,
+            updatedAt: now
+          })
+          .returning({ generation: conversationBursts.generation });
+
+        const [outbox] = await tx
+          .insert(outboxEvents)
+          .values({
+            ownerId: owner.id,
+            contactId: contact!.id,
+            businessConnectionId: connection.id,
+            eventType: "OWNER_MANUAL",
+            payloadJson: {
+              businessConnectionId: connection.id,
+              messageId,
+              generation: burst!.generation,
+              cancelledAtMs: now.getTime()
+            },
+            status: "PENDING"
+          })
+          .returning({ id: outboxEvents.id });
+
+        if (outbox) {
+          outboxEventIds.push(outbox.id);
+          primaryOutboxId = outbox.id;
+        }
+      }
 
       // Never touch DELIVERY_UNKNOWN drafts
       await tx
@@ -543,7 +942,7 @@ export class DrizzleIngestRepository implements IngestRepository {
         .set({
           status: "CANCELLED_STALE",
           staleReason: "owner_manual_reply",
-          updatedAt: new Date()
+          updatedAt: now
         })
         .where(
           and(
@@ -553,32 +952,71 @@ export class DrizzleIngestRepository implements IngestRepository {
           )
         );
 
-      const [outbox] = await tx
-        .insert(outboxEvents)
-        .values({
-          ownerId: owner.id,
-          contactId: contact!.id,
-          businessConnectionId: connection.id,
-          eventType: "OWNER_MANUAL",
-          payloadJson: {
-            messageId,
-            generation: burst!.generation,
-            cancelledAtMs: Date.now()
-          },
-          status: "PENDING"
-        })
-        .returning({ id: outboxEvents.id });
+      return {
+        deduplicated: false,
+        staged: false,
+        suppressed: false,
+        eligible: true,
+        outboxEventId: primaryOutboxId ?? outboxEventIds[0] ?? null,
+        outboxEventIds,
+        reconciledDraftId: null,
+        configNotificationId,
+        stagedBriefId
+      };
+    }
+
+    // 5. Strict text-only MVP guard: ignore non-text/media/empty messages without scheduling AI burst
+    if (!isSupportedTextMessage) {
+      await tx.insert(auditLogs).values({
+        ownerId: owner.id,
+        actor: "SYSTEM",
+        action: "UNSUPPORTED_NON_TEXT_MESSAGE_IGNORED",
+        metadataJson: {
+          messageId,
+          hasText: Boolean(message.text),
+          hasCaption: Boolean(message.caption),
+          hasUnsupportedMedia
+        }
+      });
 
       return {
         deduplicated: false,
         staged: false,
-        eligible: true,
-        outboxEventId: outbox!.id,
+        suppressed: false,
+        eligible: false,
+        outboxEventId: null,
         reconciledDraftId: null
       };
     }
 
-    // 5. Eligible CONTACT -> schedule/extend burst & emit CONTACT_MSG outbox event
+    // 6. Suppress burst/outbox creation while contact is in Manual Takeover (message & 24h window already recorded)
+    if (
+      Boolean(contact!.isPaused) ||
+      (contact!.pausedUntil instanceof Date &&
+        contact!.pausedUntil.getTime() > Date.now())
+    ) {
+      await tx.insert(auditLogs).values({
+        ownerId: owner.id,
+        actor: "SYSTEM",
+        action: "CONTACT_MESSAGE_SUPPRESSED_MANUAL_TAKEOVER",
+        metadataJson: {
+          contactId: contact!.id,
+          businessConnectionId: connection.id,
+          messageId
+        }
+      });
+
+      return {
+        deduplicated: false,
+        staged: false,
+        suppressed: true,
+        eligible: false,
+        outboxEventId: null,
+        reconciledDraftId: null
+      };
+    }
+
+    // 7. Eligible CONTACT text message -> schedule/extend burst & emit CONTACT_MSG outbox event
     const urgency = detectUrgency(text, owner.urgentKeywords);
     const nowMs = Date.now();
 
@@ -588,6 +1026,7 @@ export class DrizzleIngestRepository implements IngestRepository {
       .where(
         and(
           eq(conversationBursts.ownerId, owner.id),
+          eq(conversationBursts.businessConnectionId, connection.id),
           eq(conversationBursts.contactId, contact!.id)
         )
       )
@@ -602,6 +1041,7 @@ export class DrizzleIngestRepository implements IngestRepository {
       existingScheduledReplyAtMs: isActivePending
         ? existingBurst.scheduledReplyAt?.getTime() ?? null
         : null,
+      existingBurstIsUrgent: isActivePending ? existingBurst.isUrgent : false,
       isUrgent: urgency.isUrgent,
       config: {
         burstWindowSec: owner.burstWindowSec,
@@ -613,28 +1053,69 @@ export class DrizzleIngestRepository implements IngestRepository {
       .insert(conversationBursts)
       .values({
         ownerId: owner.id,
+        businessConnectionId: connection.id,
         contactId: contact!.id,
         status: "PENDING_BURST",
         generation: 1,
+        isUrgent: schedule.effectiveIsUrgent,
         burstStartedAt: new Date(schedule.burstStartedAtMs),
         scheduledReplyAt: new Date(schedule.scheduledReplyAtMs),
         maxWaitAt: new Date(schedule.maxWaitAtMs),
+        processingLeaseUntil: null,
+        processingLeaseToken: null,
         lastMessageId: messageId,
         updatedAt: new Date()
       })
       .onConflictDoUpdate({
-        target: [conversationBursts.ownerId, conversationBursts.contactId],
+        target: [
+          conversationBursts.ownerId,
+          conversationBursts.businessConnectionId,
+          conversationBursts.contactId
+        ],
         set: {
           status: "PENDING_BURST",
           generation: sql`${conversationBursts.generation} + 1`,
+          isUrgent: schedule.effectiveIsUrgent,
           burstStartedAt: new Date(schedule.burstStartedAtMs),
           scheduledReplyAt: new Date(schedule.scheduledReplyAtMs),
           maxWaitAt: new Date(schedule.maxWaitAtMs),
+          processingLeaseUntil: null,
+          processingLeaseToken: null,
+          attemptCount: 0,
+          lastFailureCode: null,
+          lastFailureReason: null,
+          lastFailureAt: null,
+          failedAt: null,
           lastMessageId: messageId,
           updatedAt: new Date()
         }
       })
-      .returning({ generation: conversationBursts.generation });
+      .returning({
+        id: conversationBursts.id,
+        generation: conversationBursts.generation
+      });
+
+    if (isActivePending && existingBurst) {
+      // Carry forward messages belonging to this same active burst window to the new generation
+      await tx.execute(
+        sql`INSERT INTO burst_messages (burst_id, generation, message_id, owner_id, business_connection_id)
+            SELECT burst_id, ${burst!.generation}, message_id, owner_id, business_connection_id
+            FROM burst_messages
+            WHERE burst_id = ${burst!.id} AND generation = ${existingBurst.generation}
+            ON CONFLICT DO NOTHING`
+      );
+    }
+
+    await tx
+      .insert(burstMessages)
+      .values({
+        burstId: burst!.id,
+        generation: burst!.generation,
+        messageId,
+        ownerId: owner.id,
+        businessConnectionId: connection.id
+      })
+      .onConflictDoNothing();
 
     const [outbox] = await tx
       .insert(outboxEvents)
@@ -644,10 +1125,14 @@ export class DrizzleIngestRepository implements IngestRepository {
         businessConnectionId: connection.id,
         eventType: "CONTACT_MSG",
         payloadJson: {
+          businessConnectionId: connection.id,
           messageId,
           generation: burst!.generation,
           receivedAtMs: nowMs,
-          isUrgent: urgency.isUrgent
+          burstStartedAtMs: schedule.burstStartedAtMs,
+          scheduledReplyAtMs: schedule.scheduledReplyAtMs,
+          maxWaitAtMs: schedule.maxWaitAtMs,
+          isUrgent: schedule.effectiveIsUrgent
         },
         status: "PENDING"
       })
@@ -656,9 +1141,17 @@ export class DrizzleIngestRepository implements IngestRepository {
     return {
       deduplicated: false,
       staged: false,
+      suppressed: false,
       eligible: true,
       outboxEventId: outbox!.id,
-      reconciledDraftId: null
+      reconciledDraftId: null,
+      readReceipt: connection.rightsJson.canReadMessages
+        ? {
+            businessConnectionId: connectionKey,
+            chatId: message.chat.id,
+            messageId: message.message_id
+          }
+        : null
     };
   }
 
@@ -766,6 +1259,21 @@ export class DrizzleIngestRepository implements IngestRepository {
       .where(eq(businessConnections.telegramConnectionId, params.connectionKey));
 
     if (!connection || connection.ownerId === null) {
+      const [deletedConn] = await tx
+        .select({ telegramConnectionId: deletedConnections.telegramConnectionId })
+        .from(deletedConnections)
+        .where(eq(deletedConnections.telegramConnectionId, params.connectionKey));
+
+      if (deletedConn) {
+        return {
+          deduplicated: false,
+          staged: false,
+          suppressed: true,
+          updatedCount: 0,
+          queuedMutationCount: 0
+        };
+      }
+
       await tx
         .insert(pendingBusinessMessages)
         .values({
@@ -783,6 +1291,7 @@ export class DrizzleIngestRepository implements IngestRepository {
       return {
         deduplicated: false,
         staged: true,
+        suppressed: false,
         updatedCount: 0,
         queuedMutationCount: 0
       };
@@ -799,6 +1308,7 @@ export class DrizzleIngestRepository implements IngestRepository {
         return {
           deduplicated: true,
           staged: false,
+          suppressed: false,
           updatedCount: 0,
           queuedMutationCount: 0
         };
@@ -829,6 +1339,7 @@ export class DrizzleIngestRepository implements IngestRepository {
         return {
           deduplicated: false,
           staged: false,
+          suppressed: false,
           updatedCount: 1,
           queuedMutationCount: 0
         };
@@ -836,6 +1347,7 @@ export class DrizzleIngestRepository implements IngestRepository {
       return {
         deduplicated: false,
         staged: false,
+        suppressed: false,
         updatedCount: 0,
         queuedMutationCount: 0
       };
@@ -856,6 +1368,7 @@ export class DrizzleIngestRepository implements IngestRepository {
     return {
       deduplicated: false,
       staged: false,
+      suppressed: false,
       updatedCount: 0,
       queuedMutationCount: 1
     };
@@ -894,6 +1407,26 @@ export class DrizzleIngestRepository implements IngestRepository {
       );
 
     if (!connection || connection.ownerId === null) {
+      const [deletedConn] = await tx
+        .select({ telegramConnectionId: deletedConnections.telegramConnectionId })
+        .from(deletedConnections)
+        .where(
+          eq(
+            deletedConnections.telegramConnectionId,
+            params.deleted.business_connection_id
+          )
+        );
+
+      if (deletedConn) {
+        return {
+          deduplicated: false,
+          staged: false,
+          suppressed: true,
+          updatedCount: 0,
+          queuedMutationCount: 0
+        };
+      }
+
       await tx
         .insert(pendingBusinessMessages)
         .values({
@@ -911,6 +1444,7 @@ export class DrizzleIngestRepository implements IngestRepository {
       return {
         deduplicated: false,
         staged: true,
+        suppressed: false,
         updatedCount: 0,
         queuedMutationCount: 0
       };
@@ -927,6 +1461,7 @@ export class DrizzleIngestRepository implements IngestRepository {
         return {
           deduplicated: true,
           staged: false,
+          suppressed: false,
           updatedCount: 0,
           queuedMutationCount: 0
         };
@@ -968,6 +1503,7 @@ export class DrizzleIngestRepository implements IngestRepository {
     return {
       deduplicated: false,
       staged: false,
+      suppressed: false,
       updatedCount: updated.length,
       queuedMutationCount: missingIds.length
     };
@@ -1070,9 +1606,36 @@ export class DrizzleIngestRepository implements IngestRepository {
     return { replayedCount, lostLease: false };
   }
 
+  async findUnreplayedConnectionIds(limit: number): Promise<string[]> {
+    const httpDb = createHttpDb(this.databaseUrl);
+    const rows = await httpDb
+      .selectDistinct({
+        telegramConnectionId: businessConnections.telegramConnectionId
+      })
+      .from(pendingBusinessMessages)
+      .innerJoin(
+        businessConnections,
+        eq(
+          businessConnections.telegramConnectionId,
+          pendingBusinessMessages.telegramConnectionId
+        )
+      )
+      .where(
+        and(
+          isNull(pendingBusinessMessages.replayedAt),
+          isNotNull(businessConnections.ownerId),
+          sql`(${businessConnections.replayLeaseUntil} IS NULL OR ${businessConnections.replayLeaseUntil} < now())`
+        )
+      )
+      .limit(limit);
+
+    return rows.map((r) => r.telegramConnectionId);
+  }
+
   async purgeExpiredStagingRows(now = new Date()): Promise<{
     deletedPendingMessages: number;
     deletedPendingMutations: number;
+    deletedPendingReactivations: number;
   }> {
     const httpDb = createHttpDb(this.databaseUrl);
     const deletedMsgs = await httpDb
@@ -1085,9 +1648,15 @@ export class DrizzleIngestRepository implements IngestRepository {
       .where(lt(pendingMessageMutations.expiresAt, now))
       .returning({ id: pendingMessageMutations.id });
 
+    const deletedReactivations = await httpDb
+      .delete(pendingConnectionReactivations)
+      .where(lt(pendingConnectionReactivations.expiresAt, now))
+      .returning({ id: pendingConnectionReactivations.id });
+
     return {
       deletedPendingMessages: deletedMsgs.length,
-      deletedPendingMutations: deletedMuts.length
+      deletedPendingMutations: deletedMuts.length,
+      deletedPendingReactivations: deletedReactivations.length
     };
   }
 }

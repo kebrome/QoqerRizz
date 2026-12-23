@@ -52,6 +52,17 @@ describe("Outbound delivery state machine", () => {
     ).toBe("REJECTED");
   });
 
+  it("transitions FAILED_RETRYABLE via RETRY_DUE to READY_TO_SEND before SENDING", () => {
+    expect(() =>
+      transitionDeliveryState("FAILED_RETRYABLE", { type: "START_SEND" })
+    ).toThrow(/Invalid delivery state transition/);
+
+    const ready = transitionDeliveryState("FAILED_RETRYABLE", {
+      type: "RETRY_DUE"
+    });
+    expect(ready).toBe("READY_TO_SEND");
+  });
+
   it("cancels pending approval or ready drafts when superseded by new message or owner reply", () => {
     expect(
       transitionDeliveryState("PENDING_APPROVAL", { type: "STALE_SUPERSEDED" })

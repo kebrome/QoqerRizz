@@ -43,6 +43,14 @@ export const telegramMessageSchema = z.object({
   edit_date: z.number().int().optional(),
   text: z.string().optional(),
   caption: z.string().optional(),
+  photo: z.unknown().optional(),
+  voice: z.unknown().optional(),
+  audio: z.unknown().optional(),
+  video: z.unknown().optional(),
+  video_note: z.unknown().optional(),
+  animation: z.unknown().optional(),
+  sticker: z.unknown().optional(),
+  document: z.unknown().optional(),
   business_connection_id: z.string().min(1).optional(),
   reply_to_message: z
     .object({
@@ -57,9 +65,19 @@ export const deletedBusinessMessagesSchema = z.object({
   message_ids: z.array(z.number().int().positive()).min(1)
 });
 
+export const callbackQuerySchema = z.object({
+  id: z.string().min(1),
+  from: telegramUserSchema,
+  message: telegramMessageSchema.optional(),
+  inline_message_id: z.string().optional(),
+  chat_instance: z.string().min(1),
+  data: z.string().optional()
+});
+
 export const telegramUpdateSchema = z.object({
   update_id: z.number().int().nonnegative(),
   message: telegramMessageSchema.optional(),
+  callback_query: callbackQuerySchema.optional(),
   business_connection: businessConnectionSchema.optional(),
   business_message: telegramMessageSchema.optional(),
   edited_business_message: telegramMessageSchema.optional(),
@@ -67,6 +85,7 @@ export const telegramUpdateSchema = z.object({
 });
 
 export type TelegramUpdate = z.infer<typeof telegramUpdateSchema>;
+export type TelegramCallbackQuery = z.infer<typeof callbackQuerySchema>;
 export type TelegramBusinessConnection = z.infer<typeof businessConnectionSchema>;
 export type TelegramMessage = z.infer<typeof telegramMessageSchema>;
 export type TelegramDeletedBusinessMessages = z.infer<typeof deletedBusinessMessagesSchema>;

@@ -28,12 +28,15 @@ function createMockIngestRepo(): IngestRepository {
     ingestBusinessConnectionAtomically: vi.fn(async () => ({
       deduplicated: false,
       stale: false,
+      suppressed: false,
+      reactivationNotificationId: null,
       outboxEventId: null,
       connectionId: "conn-1"
     })),
     ingestBusinessMessageAtomically: vi.fn(async () => ({
       deduplicated: false,
       staged: false,
+      suppressed: false,
       eligible: true,
       outboxEventId: null,
       reconciledDraftId: null
@@ -41,12 +44,14 @@ function createMockIngestRepo(): IngestRepository {
     ingestEditedBusinessMessageAtomically: vi.fn(async () => ({
       deduplicated: false,
       staged: false,
+      suppressed: false,
       updatedCount: 1,
       queuedMutationCount: 0
     })),
     ingestDeletedBusinessMessagesAtomically: vi.fn(async () => ({
       deduplicated: false,
       staged: false,
+      suppressed: false,
       updatedCount: 2,
       queuedMutationCount: 0
     })),
@@ -54,9 +59,11 @@ function createMockIngestRepo(): IngestRepository {
       replayedCount: 0,
       lostLease: false
     })),
+    findUnreplayedConnectionIds: vi.fn(async () => []),
     purgeExpiredStagingRows: vi.fn(async () => ({
       deletedPendingMessages: 0,
-      deletedPendingMutations: 0
+      deletedPendingMutations: 0,
+      deletedPendingReactivations: 0
     }))
   };
 }

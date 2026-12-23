@@ -10,6 +10,7 @@ export type DeliveryEvent =
   | { type: "SEND_FAILED_RETRYABLE" }
   | { type: "SEND_FAILED_PERMANENT" }
   | { type: "SEND_OUTCOME_UNKNOWN" }
+  | { type: "RETRY_DUE" }
   | { type: "ECHO_RECONCILED" }
   | { type: "OWNER_CONFIRMED_RETRY" }
   | { type: "STALE_SUPERSEDED" };
@@ -39,7 +40,7 @@ const ALLOWED_TRANSITIONS: Record<
     SEND_OUTCOME_UNKNOWN: "DELIVERY_UNKNOWN"
   },
   FAILED_RETRYABLE: {
-    START_SEND: "SENDING",
+    RETRY_DUE: "READY_TO_SEND",
     STALE_SUPERSEDED: "CANCELLED_STALE"
   },
   DELIVERY_UNKNOWN: {

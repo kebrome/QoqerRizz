@@ -16,6 +16,8 @@ describe("PendingReplayService", () => {
         userChatId: 555,
         status: "ACTIVE" as const,
         isEnabled: true,
+        assistantEnabled: true,
+        label: null,
         rightsJson: {
           canReply: true,
           canReadMessages: true,
@@ -25,7 +27,23 @@ describe("PendingReplayService", () => {
         lastConnectionUpdateId: 100
       })),
       acquireReplayLease: vi.fn(async () => true),
-      releaseReplayLease: vi.fn(async () => undefined)
+      releaseReplayLease: vi.fn(async () => undefined),
+      listByOwnerId: vi.fn(async () => []),
+      setAssistantEnabledAtomically: vi.fn(async () => ({
+        deduplicated: false,
+        updated: true,
+        notificationId: null
+      })),
+      reactivatePendingConnectionAtomically: vi.fn(async () => ({
+        deduplicated: false,
+        reactivated: true,
+        notificationId: null
+      })),
+      rejectPendingReactivationAtomically: vi.fn(async () => ({
+        deduplicated: false,
+        removed: true,
+        notificationId: null
+      }))
     };
 
     const ingestRepo = {
@@ -59,6 +77,8 @@ describe("PendingReplayService", () => {
         userChatId: 555,
         status: "ACTIVE" as const,
         isEnabled: true,
+        assistantEnabled: true,
+        label: null,
         rightsJson: {
           canReply: true,
           canReadMessages: true,
@@ -68,7 +88,23 @@ describe("PendingReplayService", () => {
         lastConnectionUpdateId: 100
       })),
       acquireReplayLease: vi.fn(async () => true),
-      releaseReplayLease: vi.fn(async () => undefined)
+      releaseReplayLease: vi.fn(async () => undefined),
+      listByOwnerId: vi.fn(async () => []),
+      setAssistantEnabledAtomically: vi.fn(async () => ({
+        deduplicated: false,
+        updated: true,
+        notificationId: null
+      })),
+      reactivatePendingConnectionAtomically: vi.fn(async () => ({
+        deduplicated: false,
+        reactivated: true,
+        notificationId: null
+      })),
+      rejectPendingReactivationAtomically: vi.fn(async () => ({
+        deduplicated: false,
+        removed: true,
+        notificationId: null
+      }))
     };
 
     const ingestRepo = {
@@ -102,6 +138,8 @@ describe("PendingReplayService", () => {
         userChatId: 555,
         status: "ACTIVE" as const,
         isEnabled: true,
+        assistantEnabled: true,
+        label: null,
         rightsJson: {
           canReply: true,
           canReadMessages: true,
@@ -111,7 +149,23 @@ describe("PendingReplayService", () => {
         lastConnectionUpdateId: 100
       })),
       acquireReplayLease: vi.fn(async () => false),
-      releaseReplayLease: vi.fn(async () => undefined)
+      releaseReplayLease: vi.fn(async () => undefined),
+      listByOwnerId: vi.fn(async () => []),
+      setAssistantEnabledAtomically: vi.fn(async () => ({
+        deduplicated: false,
+        updated: true,
+        notificationId: null
+      })),
+      reactivatePendingConnectionAtomically: vi.fn(async () => ({
+        deduplicated: false,
+        reactivated: true,
+        notificationId: null
+      })),
+      rejectPendingReactivationAtomically: vi.fn(async () => ({
+        deduplicated: false,
+        removed: true,
+        notificationId: null
+      }))
     };
 
     const ingestRepo = {

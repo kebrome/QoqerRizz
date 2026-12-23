@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { computeBurstSchedule } from "../../src/domain/burst-policy.js";
 
 describe("computeBurstSchedule", () => {
-  it("uses 12s burst window and 45s max wait by default", () => {
+  it("uses 6s burst window and 45s max wait by default", () => {
     const t0 = 1_000_000;
     const res = computeBurstSchedule({
       nowMs: t0,
@@ -11,7 +11,7 @@ describe("computeBurstSchedule", () => {
     });
 
     expect(res.burstStartedAtMs).toBe(t0);
-    expect(res.scheduledReplyAtMs).toBe(t0 + 12_000);
+    expect(res.scheduledReplyAtMs).toBe(t0 + 6_000);
     expect(res.maxWaitAtMs).toBe(t0 + 45_000);
     expect(res.effectiveIsUrgent).toBe(false);
     expect(res.cappedByMaxWait).toBe(false);
@@ -46,7 +46,7 @@ describe("computeBurstSchedule", () => {
       existingBurstStartedAtMs: null,
       isUrgent: false
     });
-    expect(first.scheduledReplyAtMs).toBe(t0 + 12_000);
+    expect(first.scheduledReplyAtMs).toBe(t0 + 6_000);
 
     const urgentFollowUp = computeBurstSchedule({
       nowMs: t0 + 2_000,
@@ -77,7 +77,7 @@ describe("computeBurstSchedule", () => {
     });
 
     expect(msg2.burstStartedAtMs).toBe(t0);
-    expect(msg2.scheduledReplyAtMs).toBe(t0 + 12_000);
+    expect(msg2.scheduledReplyAtMs).toBe(t0 + 6_000);
     expect(msg2.maxWaitAtMs).toBe(t0 + 45_000);
   });
 

@@ -2,8 +2,11 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { createHttpDb, withTransaction } from "../index.js";
 import {
   auditLogs,
+  businessConnections,
+  configNotifications,
   conversationBursts,
   outboxEvents,
+  owners,
   replyDrafts
 } from "../schema.js";
 import type { ConnectionStateSnapshot, OutboxEventRecord, OutboxRepository } from "../../ports/repositories.js";
@@ -16,6 +19,7 @@ function toOutboxRecord(
     ownerId: row.ownerId,
     contactId: row.contactId,
     businessConnectionId: row.businessConnectionId,
+    replyDraftId: row.replyDraftId,
     eventType: row.eventType,
     payloadJson: row.payloadJson,
     status: row.status,
@@ -173,7 +177,17 @@ export class DrizzleOutboxRepository implements OutboxRepository {
     outboxEventId: string,
     leaseToken: string,
     leaseDurationSec: number
-  ): Promise<{ processed: boolean; reason: string }> {
+  ): Promise<{
+    processed: boolean;
+    reason: string;
+    notificationId: string | null;
+    haltedBursts: Array<{
+      ownerId: string;
+      businessConnectionId: string;
+      contactId: string;
+      generation: number;
+    }>;
+  }> {
     return withTransaction(this.databaseUrl, async (tx) => {
       const [claimed] = await tx
         .update(outboxEvents)
@@ -192,7 +206,12 @@ export class DrizzleOutboxRepository implements OutboxRepository {
         .returning();
 
       if (!claimed) {
-        return { processed: false, reason: "already_delivered_or_leased" };
+        return {
+          processed: false,
+          reason: "already_delivered_or_leased",
+          notificationId: null,
+          haltedBursts: []
+        };
       }
 
       const payload = claimed.payloadJson as {
@@ -205,20 +224,66 @@ export class DrizzleOutboxRepository implements OutboxRepository {
         newState !== undefined &&
         (newState.status !== "ACTIVE" || !newState.isEnabled || !newState.canReply);
 
+      let haltedBursts: Array<{
+        ownerId: string;
+        businessConnectionId: string;
+        contactId: string;
+        generation: number;
+      }> = [];
+
       if (shouldHalt && claimed.ownerId && claimed.businessConnectionId) {
-        await tx
+        const [ownerInfo] = await tx
+          .select({ telegramUserId: owners.telegramUserId })
+          .from(owners)
+          .where(eq(owners.id, claimed.ownerId));
+
+        const [conn] = await tx
+          .select({ telegramConnectionId: businessConnections.telegramConnectionId })
+          .from(businessConnections)
+          .where(eq(businessConnections.id, claimed.businessConnectionId));
+
+        // Canonical lock order: 1) owner_tg:<telegramUserId>, 2) biz_conn:<telegramConnectionId>
+        if (ownerInfo) {
+          await tx.execute(
+            sql`SELECT pg_advisory_xact_lock(hashtextextended(${`owner_tg:${ownerInfo.telegramUserId}`}, 0))`
+          );
+        }
+
+        if (conn) {
+          await tx.execute(
+            sql`SELECT pg_advisory_xact_lock(hashtextextended(${`biz_conn:${conn.telegramConnectionId}`}, 0))`
+          );
+        }
+
+        haltedBursts = await tx
           .update(conversationBursts)
           .set({
             status: "IDLE",
             generation: sql`${conversationBursts.generation} + 1`,
+            isUrgent: false,
+            burstStartedAt: null,
+            scheduledReplyAt: null,
+            maxWaitAt: null,
+            processingLeaseUntil: null,
+            processingLeaseToken: null,
             updatedAt: new Date()
           })
           .where(
             and(
               eq(conversationBursts.ownerId, claimed.ownerId),
+              eq(
+                conversationBursts.businessConnectionId,
+                claimed.businessConnectionId
+              ),
               inArray(conversationBursts.status, ["PENDING_BURST", "PROCESSING"])
             )
-          );
+          )
+          .returning({
+            ownerId: conversationBursts.ownerId,
+            businessConnectionId: conversationBursts.businessConnectionId,
+            contactId: conversationBursts.contactId,
+            generation: conversationBursts.generation
+          });
 
         // Never touch DELIVERY_UNKNOWN drafts
         await tx
@@ -237,6 +302,8 @@ export class DrizzleOutboxRepository implements OutboxRepository {
           );
       }
 
+      let notificationId: string | null = null;
+
       if (claimed.ownerId) {
         await tx.insert(auditLogs).values({
           ownerId: claimed.ownerId,
@@ -251,6 +318,38 @@ export class DrizzleOutboxRepository implements OutboxRepository {
             newState: payload.newState ?? null
           }
         });
+
+        const [owner] = await tx
+          .select({ configChatId: owners.configChatId, status: owners.status })
+          .from(owners)
+          .where(eq(owners.id, claimed.ownerId));
+
+        if (
+          owner?.configChatId &&
+          (owner.status === "ACTIVE" || owner.status === "PAUSED") &&
+          newState
+        ) {
+          const text =
+            newState.status === "ACTIVE"
+              ? "Your Telegram Business connection is now active."
+              : newState.status === "INSUFFICIENT_PERMISSIONS"
+                ? "Your Telegram Business connection is linked, but 'Reply to messages' (can_reply) permission is disabled. Enable it in Telegram Business settings to allow replies."
+                : "Your Telegram Business connection was disabled in Telegram.";
+
+          const [notif] = await tx
+            .insert(configNotifications)
+            .values({
+              ownerId: claimed.ownerId,
+              chatId: owner.configChatId,
+              idempotencyKey: `outbox:${claimed.id}:SEND_MESSAGE`,
+              kind: "SEND_MESSAGE",
+              payloadJson: { text },
+              status: "PENDING"
+            })
+            .onConflictDoNothing()
+            .returning({ id: configNotifications.id });
+          notificationId = notif?.id ?? null;
+        }
       }
 
       await tx
@@ -268,7 +367,12 @@ export class DrizzleOutboxRepository implements OutboxRepository {
           )
         );
 
-      return { processed: true, reason: "delivered" };
+      return {
+        processed: true,
+        reason: "delivered",
+        notificationId,
+        haltedBursts
+      };
     });
   }
 

@@ -24,12 +24,15 @@ function createIngestStub(): IngestRepository {
     ingestBusinessConnectionAtomically: vi.fn(async () => ({
       deduplicated: false,
       stale: false,
+      suppressed: false,
+      reactivationNotificationId: null,
       outboxEventId: "11111111-1111-1111-1111-111111111111",
       connectionId: "conn-1"
     })),
     ingestBusinessMessageAtomically: vi.fn(async () => ({
       deduplicated: false,
       staged: false,
+      suppressed: false,
       eligible: true,
       outboxEventId: "22222222-2222-2222-2222-222222222222",
       reconciledDraftId: null
@@ -37,12 +40,14 @@ function createIngestStub(): IngestRepository {
     ingestEditedBusinessMessageAtomically: vi.fn(async () => ({
       deduplicated: false,
       staged: false,
+      suppressed: false,
       updatedCount: 1,
       queuedMutationCount: 0
     })),
     ingestDeletedBusinessMessagesAtomically: vi.fn(async () => ({
       deduplicated: false,
       staged: false,
+      suppressed: false,
       updatedCount: 2,
       queuedMutationCount: 0
     })),
@@ -50,9 +55,11 @@ function createIngestStub(): IngestRepository {
       replayedCount: 0,
       lostLease: false
     })),
+    findUnreplayedConnectionIds: vi.fn(async () => []),
     purgeExpiredStagingRows: vi.fn(async () => ({
       deletedPendingMessages: 0,
-      deletedPendingMutations: 0
+      deletedPendingMutations: 0,
+      deletedPendingReactivations: 0
     }))
   };
 }
@@ -106,6 +113,8 @@ describe("handleBusinessBotWebhook routing", () => {
     vi.mocked(ingestRepo.ingestBusinessConnectionAtomically).mockResolvedValueOnce({
       deduplicated: false,
       stale: true,
+      suppressed: false,
+      reactivationNotificationId: null,
       outboxEventId: null,
       connectionId: "conn-1"
     });
@@ -145,7 +154,8 @@ describe("handleBusinessBotWebhook routing", () => {
       ok: true,
       type: "business_connection",
       deduplicated: false,
-      stale: true
+      stale: true,
+      suppressed: false
     });
     expect(waitUntil).not.toHaveBeenCalled();
   });
@@ -155,6 +165,7 @@ describe("handleBusinessBotWebhook routing", () => {
     vi.mocked(ingestRepo.ingestBusinessMessageAtomically).mockResolvedValueOnce({
       deduplicated: false,
       staged: true,
+      suppressed: false,
       eligible: false,
       outboxEventId: null,
       reconciledDraftId: null

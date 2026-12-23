@@ -29,6 +29,69 @@
       "when": 1796914696428,
       "tag": "0003_youthful_solo",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796929196392,
+      "tag": "0004_perfect_maverick",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796931079385,
+      "tag": "0005_aberrant_taskmaster",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797233861724,
+      "tag": "0006_skinny_smasher",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797242960323,
+      "tag": "0007_freezing_obadiah_stane",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797242984205,
+      "tag": "0008_cuddly_shadow_king",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797410785970,
+      "tag": "0009_sweet_millenium_guard",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797592097984,
+      "tag": "0010_lazy_swarm",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797596129001,
+      "tag": "0011_sudden_stellaris",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797682417788,
+      "tag": "0012_eminent_lord_hawal",
+      "breakpoints": true
     }
   ]
 }
